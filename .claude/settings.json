@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git -C /home/nhat/Documents/HUST/20252/LLM4SE/Codesmell/DeepSmells-main add tests/test_model.py program/ease_deepsmells/model.py)",
+      "Bash(git -C /home/nhat/Documents/HUST/20252/LLM4SE/Codesmell/DeepSmells-main commit -m ' *)"
+    ]
+  }
+}

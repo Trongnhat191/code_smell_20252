@@ -9,7 +9,7 @@ from sklearn.metrics import confusion_matrix
 
 # pytorch lib
 import torch
-from torch.cuda.amp import GradScaler, autocast
+from torch.cuda.amp import GradScaler
 
 # my tool
 from utils import write_file
@@ -36,7 +36,7 @@ class Trainer():
             inputs = self._convert_if_not_tensor(cache[0], dtype=torch.long)
             targets = self._convert_if_not_tensor(cache[1], dtype=torch.float)
 
-            with autocast(enabled=True):
+            with torch.amp.autocast(device_type=self.device.type, enabled=True):
                 outputs = self.model(inputs)
                 loss = self.train_loss_fn(outputs, targets)
                 loss_itm = loss.item()
@@ -44,10 +44,10 @@ class Trainer():
                 train_pbar.set_description(f'train_loss: {loss_itm:.4f}')
 
                 config.Config.SCALER.scale(loss).backward()
-                config.Config.SCALER.step(self.optimizer)
+                skip_lr = config.Config.SCALER.step(self.optimizer)
                 config.Config.SCALER.update()
                 self.optimizer.zero_grad()
-                if self.scheduler is not None:
+                if self.scheduler is not None and not skip_lr:
                     self.scheduler.step()
 
             
@@ -110,23 +110,29 @@ class Trainer():
 
             # Result of epoch train
             train_preds, train_targets = self.train_one_epoch()
-            train_loss_all = self.train_loss_fn(torch.Tensor(train_preds), torch.Tensor(train_targets))
+            train_loss_all = self.train_loss_fn(
+                torch.tensor(train_preds, device=self.device),
+                torch.tensor(train_targets, device=self.device),
+            )
 
             train_preds = [True if torch.sigmoid(torch.tensor(pred[0])) >= threshold else False for pred in train_preds]
             train_targets = [True if target[0] == 1.0 else False for target in train_targets]
             train_precision, train_recall, train_f1, train_mcc = self.evaluation_metrics(train_preds, train_targets)
-            print(f"Training Loss: {train_loss_all:.4f}")
-            write_file(track_file, f"Training Loss: {train_loss_all:.4f}\n")
+            print(f"Training Loss: {train_loss_all:.4f} | P: {train_precision:.4f} R: {train_recall:.4f} F1: {train_f1:.4f} MCC: {train_mcc:.4f}")
+            write_file(track_file, f"Training Loss: {train_loss_all:.4f} | P: {train_precision:.4f} R: {train_recall:.4f} F1: {train_f1:.4f} MCC: {train_mcc:.4f}\n")
 
             # Result of epoch valid
             valid_preds, valid_targets = self.valid_one_epoch()
-            valid_loss_all = self.valid_loss_fn(torch.Tensor(valid_preds), torch.Tensor(valid_targets))
+            valid_loss_all = self.valid_loss_fn(
+                torch.tensor(valid_preds, device=self.device),
+                torch.tensor(valid_targets, device=self.device),
+            )
 
             valid_preds = [True if torch.sigmoid(torch.tensor(pred[0])) >= threshold else False for pred in valid_preds]
             valid_targets = [True if target[0] == 1.0 else False for target in valid_targets]
             valid_precision, valid_recall, valid_f1, valid_mcc = self.evaluation_metrics(valid_preds, valid_targets)
-            print(f'Validation loss: {valid_loss_all:.4f}')
-            write_file(track_file, f"Validation loss: {valid_loss_all:.4f}\n")
+            print(f'Validation loss: {valid_loss_all:.4f} | P: {valid_precision:.4f} R: {valid_recall:.4f} F1: {valid_f1:.4f} MCC: {valid_mcc:.4f}')
+            write_file(track_file, f"Validation loss: {valid_loss_all:.4f} | P: {valid_precision:.4f} R: {valid_recall:.4f} F1: {valid_f1:.4f} MCC: {valid_mcc:.4f}\n")
 
             if valid_f1 > best_f1:
                 best_f1 = valid_f1
