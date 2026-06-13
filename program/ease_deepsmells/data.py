@@ -1,27 +1,23 @@
-# pytorch lib
 import torch
-import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
-
-# ds lib
+from torch.utils.data import Dataset
 import numpy as np
 
-# scikit-learn lib
-from sklearn.utils import compute_class_weight
 
-class Dataset(Dataset):
-    def __init__(self, inputs, labels, is_test=False):
-        self.is_test = is_test
+class SmellDataset(Dataset):
+    def __init__(self, inputs, labels, max_seq_len: int = 512, is_test: bool = False):
         self.inputs = inputs
         self.labels = labels
-    
+        self.max_seq_len = max_seq_len
+        self.is_test = is_test
+
     def __getitem__(self, idx):
-        sample_input = torch.tensor(self.inputs[idx].reshape(1, -1), dtype=torch.float)
+        # inputs[idx] has shape (max_input_length, 1) from inputs.py — flatten then truncate
+        sample = self.inputs[idx].flatten()[:self.max_seq_len]
+        sample_input = torch.tensor(sample, dtype=torch.long)
         if self.is_test:
             return sample_input
-        else:
-            sample_label = torch.tensor([self.labels[idx]], dtype=torch.float)
-            return (sample_input, sample_label)
-    
+        sample_label = torch.tensor([self.labels[idx]], dtype=torch.float)
+        return sample_input, sample_label
+
     def __len__(self):
-        return self.inputs.shape[0]
+        return len(self.inputs)
