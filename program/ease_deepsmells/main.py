@@ -1,94 +1,105 @@
-# lib pytorch
+# program/ease_deepsmells/main.py
+import os
+import sys
+import gc
+import datetime
+
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.optim import lr_scheduler
-from torch.utils.data import Dataset, DataLoader
-
-# lib default python
-import os
-import random
-import time
-import gc
-
-# lib science math
+from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, SequentialLR
+from torch.utils.data import DataLoader, WeightedRandomSampler
 import numpy as np
 
-# lib sklearn
-from sklearn.model_selection import StratifiedKFold, KFold
+# Add dl_models to path for inputs.find_max_individual_token and utils imports
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'dl_models'))
 
-# my class
 import config
 import utils
 import data
 import train
-from model import CNN_LSTM, CNN_BiLSTM, calculate_size_lstm
-import time
-import datetime
-from config import argument
+from model import SmellTransformer
+from config import argument, Config
 
 args = argument()
 
-if __name__ == "__main__":
-    pos_weight_set = [
-        torch.tensor(1.0, dtype=torch.float), 
-        torch.tensor(2.0, dtype=torch.float), 
-        torch.tensor(4.0, dtype=torch.float),
-        torch.tensor(8.0, dtype=torch.float), 
-        torch.tensor(12.0, dtype=torch.float), 
-        torch.tensor(32.0, dtype=torch.float),
-        torch.tensor(84.0, dtype=torch.float)
-    ]
-
-    kernel_size_set = [3, 4, 5, 6, 7]
-
+if __name__ == '__main__':
     SMELL = args.smell
     now = datetime.datetime.now()
 
-    data_path = os.path.join(os.path.join(args.data, SMELL), config.Config.DIM)
+    data_path = os.path.join(args.data, SMELL, Config.DIM)
     datasets = utils.get_all_data(data_path, SMELL)
 
-    # Sample elements randomly from given list of ids, no replacement
-    train_set = data.Dataset(datasets.train_data, datasets.train_labels)
-    valid_set = data.Dataset(datasets.eval_data, datasets.eval_labels)
+    # Auto-compute pos_weight from actual label distribution (replaces manual grid search)
+    neg_count = int(np.sum(datasets.train_labels == 0))
+    pos_count = int(np.sum(datasets.train_labels == 1))
+    pos_weight = torch.tensor(neg_count / pos_count, dtype=torch.float).to(Config.DEVICE)
+    print(f'[INFO] Class balance — neg: {neg_count}, pos: {pos_count}, pos_weight: {pos_weight.item():.2f}')
 
-    # Define data loaders for training and testing data in this fold
-    train_loader = DataLoader(train_set, batch_size=args.train_batchsize, shuffle=True)
-    valid_loader = DataLoader(valid_set, batch_size=args.valid_batchsize, shuffle=True)
+    # Datasets
+    train_set = data.SmellDataset(datasets.train_data, datasets.train_labels, max_seq_len=Config.MAX_SEQ_LEN)
+    valid_set = data.SmellDataset(datasets.eval_data, datasets.eval_labels, max_seq_len=Config.MAX_SEQ_LEN)
 
-    length_code = train_set[0][0].size()[1]
+    # WeightedRandomSampler — each batch sees Positive more frequently
+    sample_weights = np.where(datasets.train_labels == 1, float(neg_count / pos_count), 1.0)
+    sampler = WeightedRandomSampler(
+        weights=torch.tensor(sample_weights, dtype=torch.float),
+        num_samples=len(sample_weights),
+        replacement=True,
+    )
+    train_loader = DataLoader(train_set, batch_size=args.train_batchsize, sampler=sampler)
+    valid_loader = DataLoader(valid_set, batch_size=args.valid_batchsize, shuffle=False)
 
-    for pos_weight in pos_weight_set:
-        for kernel_size in kernel_size_set:
-            # Calculate size LSTM - CC
-            input_size_lstm = calculate_size_lstm(input_size=length_code, kernel_size=kernel_size)
+    # Auto-detect vocab size (walks data directory once at startup)
+    from inputs import find_max_individual_token
+    print('[INFO] Computing vocab size from data...')
+    vocab_size = find_max_individual_token(data_path)
+    print(f'[INFO] vocab_size = {vocab_size}')
 
-            # Initialize the model, optimizer, scheduler, loss
-            if args.model == 'DeepSmells':
-                model = CNN_LSTM(kernel_size = kernel_size, input_size_lstm=input_size_lstm, hidden_size_lstm=args.hidden_size_lstm).to(config.Config.DEVICE)
-            if args.model == 'DeepSmells-BiLSTM':
-                model = CNN_BiLSTM(kernel_size = kernel_size, input_size_lstm=input_size_lstm, hidden_size_lstm=args.hidden_size_lstm).to(config.Config.DEVICE)
-            optimizer = optim.SGD(model.parameters(), lr=args.lr)
-            # step_lr_scheduler = lr_scheduler.StepLR(optimizer, step_size=5, gamma=0.8)
+    # Model
+    model = SmellTransformer(
+        vocab_size=vocab_size,
+        d_model=Config.D_MODEL,
+        nhead=Config.NHEAD,
+        num_layers=Config.N_LAYERS,
+        dim_feedforward=Config.DIM_FEEDFORWARD,
+        dropout=Config.DROPOUT,
+        max_seq_len=Config.MAX_SEQ_LEN,
+    ).to(Config.DEVICE)
 
-            train_loss_fn, valid_loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight), nn.BCEWithLogitsLoss(pos_weight=pos_weight)
-            
-            trainer = train.Trainer(
-                device = config.Config.DEVICE,
-                dataloader = (train_loader, valid_loader),
-                model = model,
-                loss_fns = (train_loss_fn, valid_loss_fn),
-                optimizer = optimizer,
-                # scheduler = step_lr_scheduler,
-            )
+    # Optimizer: AdamW
+    optimizer = optim.AdamW(model.parameters(), lr=Config.LR, weight_decay=Config.WEIGHT_DECAY)
 
-            best_precision, best_recall, best_f1, best_mcc = trainer.fit(
-                epochs = args.nb_epochs,
-                output_dir = args.checkpoint_dir,
-                track_dir = args.tracking_dir,
-                custom_name = f'Model_RQ1_{SMELL}_{args.model}_{now.strftime("%d%m%Y_%H%M")}_posweight_{pos_weight.item()}_kernel_{kernel_size}',
-                threshold = args.threshold,
-            )
+    # Scheduler: linear warmup → cosine decay (stepped per batch in Trainer)
+    total_steps = args.nb_epochs * len(train_loader)
+    warmup_steps = int(total_steps * Config.WARMUP_RATIO)
+    warmup_sched = LinearLR(optimizer, start_factor=0.1, end_factor=1.0, total_iters=warmup_steps)
+    cosine_sched = CosineAnnealingLR(optimizer, T_max=max(1, total_steps - warmup_steps))
+    scheduler = SequentialLR(
+        optimizer,
+        schedulers=[warmup_sched, cosine_sched],
+        milestones=[warmup_steps],
+    )
 
-            # del model, optimizer, train_loss_fn, valid_loss_fn, trainer, best_precision, best_recall, best_f1, best_mcc
-            gc.collect()
+    # Loss
+    loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+
+    trainer = train.Trainer(
+        device=Config.DEVICE,
+        dataloader=(train_loader, valid_loader),
+        model=model,
+        loss_fns=(loss_fn, loss_fn),
+        optimizer=optimizer,
+        scheduler=scheduler,
+    )
+
+    custom_name = f'SmellTransformer_{SMELL}_{now.strftime("%d%m%Y_%H%M")}'
+    best_precision, best_recall, best_f1, best_mcc = trainer.fit(
+        epochs=args.nb_epochs,
+        output_dir=args.checkpoint_dir,
+        track_dir=args.tracking_dir,
+        custom_name=custom_name,
+        threshold=args.threshold,
+    )
+
+    gc.collect()
