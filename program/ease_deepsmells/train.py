@@ -33,7 +33,7 @@ class Trainer():
         train_preds, train_targets = [], []
         
         for idx, cache in train_pbar:
-            inputs = self._convert_if_not_tensor(cache[0], dtype=torch.float)
+            inputs = self._convert_if_not_tensor(cache[0], dtype=torch.long)
             targets = self._convert_if_not_tensor(cache[1], dtype=torch.float)
 
             with autocast(enabled=True):
@@ -69,7 +69,7 @@ class Trainer():
         valid_preds, valid_targets = [], []
 
         for idx, cache in valid_pbar:
-            inputs = self._convert_if_not_tensor(cache[0], dtype=torch.float)
+            inputs = self._convert_if_not_tensor(cache[0], dtype=torch.long)
             targets = self._convert_if_not_tensor(cache[1], dtype=torch.float)
 
             outputs = self.model(inputs)
